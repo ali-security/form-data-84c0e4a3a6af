@@ -1,14 +1,57 @@
 name: 'Tests: node.js < 10'
 
-on: [pull_request, push]
+# Sealed build: the upstream job was `uses: ljharb/actions/.github/workflows/node.yml@main`
+# (range '>= 6 < 10', command `npm run ci-test`). A reusable-workflow job cannot carry
+# `timeout-minutes`, so it is inlined. Legacy node runs in its official docker image
+# (actions/checkout needs node 20 on the host). Dependencies are installed once under
+# node:6 with npm 6.14.15 swapped in (the images' bundled npm 3.x-5.x cannot resolve this
+# devDependency graph, and node 8/9's OpenSSL 1.1.0 fails the registry TLS handshake with
+# "tls12_check_peer_sigalg:wrong curve"); the suite then runs under each matrix node.
+# PhantomJS (driven by `npm run browser` via obake, absent from package.json) is installed
+# unsaved so the browser suite really runs; OPENSSL_CONF=/dev/null keeps its old OpenSSL
+# from aborting on the system openssl.cnf.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'regex of test files to run (empty = full suite)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+env:
+  NPM_CONFIG_REGISTRY: https://:2026-06-12T17%3A39%3A18.105000Z@time-machines-npm.sealsecurity.io/
+
 jobs:
   tests:
-    uses: ljharb/actions/.github/workflows/node.yml@main
-    with:
-      range: '>= 6 < 10'
-      type: minors
-      command: npm run ci-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - name: npm install (node 6, npm 6.14.15)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e NPM_CONFIG_REGISTRY node:6 bash -ec '
+            cd /usr/local/lib/node_modules
+            mv npm npm.orig
+            unlink /usr/local/bin/npm
+            curl -sL https://registry.npmjs.org/npm/-/npm-6.14.15.tgz | tar -xz && mv package npm
+            ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
+            cd /src
+            node -v; npm -v
+            npm install --no-audit --no-fund --unsafe-perm
+            npm install --no-save --no-audit --no-fund --unsafe-perm phantomjs-prebuilt@2.1.16
+            test -e node_modules/phantomjs-prebuilt/lib/location.js || node node_modules/phantomjs-prebuilt/install.js
+          '
+      - name: npm run ci-test (node ${{ matrix.node-version }})
+        env:
+          SEAL_TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then CMD="npm run tests-only"; else CMD="npm run ci-test"; fi
+          docker run --rm -v "$PWD":/src -w /src -e SEAL_TEST_FILTER -e OPENSSL_CONF=/dev/null -e CMD="$CMD" \
+            node:${{ matrix.node-version }} bash -ec 'node -v; $CMD'

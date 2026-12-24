@@ -1,14 +1,69 @@
 name: 'Tests: node.js >= 10'
 
-on: [pull_request, push]
+# Sealed build: the upstream job was `uses: ljharb/actions/.github/workflows/node.yml@main`
+# (range '>= 10', command `npm run ci-test`). A reusable-workflow job cannot carry
+# `timeout-minutes` and its node/matrix actions do not run on the fork, so it is
+# inlined here as a concrete matrix of node majors with the same command verbatim.
+# PhantomJS is installed (unsaved) so `npm run browser` really runs instead of no-oping.
+# The `pack` job adds the release tarball build (`npm pack`) and uploads it.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'regex of test files to run (empty = full suite)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+env:
+  NPM_CONFIG_REGISTRY: https://:2026-06-12T17%3A39%3A18.105000Z@time-machines-npm.sealsecurity.io/
+
 jobs:
   tests:
-    uses: ljharb/actions/.github/workflows/node.yml@main
-    with:
-      range: '>= 10'
-      type: minors
-      command: npm run ci-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [26, 24, 22, 20, 18, 16, 14, 12, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm install --no-audit --no-fund
+      # `npm run browser` (obake) drives PhantomJS, which is not in package.json; install it
+      # unsaved so the browser suite runs. npm 11 skips install scripts by default, hence the
+      # explicit install.js fallback that downloads the phantomjs binary.
+      - name: install phantomjs for the browser suite
+        run: |
+          npm install --no-save --no-audit --no-fund phantomjs-prebuilt@2.1.16
+          test -e node_modules/phantomjs-prebuilt/lib/location.js || node node_modules/phantomjs-prebuilt/install.js
+      - name: npm run ci-test
+        env:
+          # PhantomJS 2.1.1's bundled OpenSSL aborts on the runner's OpenSSL 3 openssl.cnf
+          OPENSSL_CONF: /dev/null
+          SEAL_TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            npm run tests-only
+          else
+            npm run ci-test
+          fi
+
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: form-data-tgz
+          path: form-data-*.tgz
+          if-no-files-found: error
